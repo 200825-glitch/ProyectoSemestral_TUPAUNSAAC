@@ -1,4 +1,8 @@
 const pool = require('../db/pool');
+const { parsePagination, parseId } = require('../utils/validate');
+
+/** Estados finales: no admiten una nueva decisión administrativa. */
+const ESTADOS_CERRADOS = ['COMPLETADO', 'RECHAZADO', 'ANULADO'];
 
 async function getAdminStats() {
   const totalReqsQuery = `SELECT COUNT(*) as total FROM solicitud`;
@@ -25,7 +29,8 @@ async function getAdminStats() {
 }
 
 async function listAdminRequests(filters = {}) {
-  const { search, estado, cod_tramite, limit = 50, offset = 0 } = filters;
+  const { search, estado, cod_tramite } = filters;
+  const { limit, offset } = parsePagination(filters, { defaultLimit: 50, maxLimit: 200 });
 
   const conditions = [];
   const params = [];
@@ -72,19 +77,33 @@ async function listAdminRequests(filters = {}) {
     ORDER BY s.fecha_solicitud DESC
     LIMIT $${paramIdx} OFFSET $${paramIdx + 1}
   `;
-  params.push(parseInt(limit, 10), parseInt(offset, 10));
+  params.push(limit, offset);
 
   const dataRes = await pool.query(dataQuery, params);
 
   return {
     total,
-    limit: parseInt(limit, 10),
-    offset: parseInt(offset, 10),
+    limit,
+    offset,
     data: dataRes.rows,
   };
 }
 
-async function processDecision(requestId, adminId, decisionData) {
+const ACCIONES_VALIDAS = ['APROBAR', 'OBSERVAR', 'RECHAZAR', 'EN_PROCESO'];
+const VALIDACIONES_DOC_VALIDAS = ['PENDIENTE', 'APROBADO', 'RECHAZADO'];
+
+// solicitud.etapa_visible y seguimiento.etapa_visible son VARCHAR(40).
+const MAX_ETAPA = 40;
+
+function badRequest(message) {
+  const error = new Error(message);
+  error.statusCode = 400;
+  return error;
+}
+
+async function processDecision(rawRequestId, adminId, decisionData = {}) {
+  const requestId = parseId(rawRequestId, 'id');
+
   const {
     accion, // 'APROBAR', 'OBSERVAR', 'RECHAZAR', 'EN_PROCESO'
     etapa_visible,
@@ -92,6 +111,38 @@ async function processDecision(requestId, adminId, decisionData) {
     observaciones_documentos, // array of { id_documento, estado_validacion, observacion }
     fecha_limite_subsanacion,
   } = decisionData;
+
+  // ── Validación de los campos que el admin puede editar ──────────────
+  if (!accion) {
+    throw badRequest(`El campo 'accion' es requerido (${ACCIONES_VALIDAS.join(', ')})`);
+  }
+  if (!ACCIONES_VALIDAS.includes(accion)) {
+    throw badRequest(
+      `Acción '${accion}' no reconocida. Valores permitidos: ${ACCIONES_VALIDAS.join(', ')}`
+    );
+  }
+  // Observar u rechazar sin motivo deja al estudiante sin saber qué corregir.
+  if ((accion === 'OBSERVAR' || accion === 'RECHAZAR') && !String(comentario || '').trim()) {
+    throw badRequest(`Se requiere un comentario para la acción '${accion}'`);
+  }
+  if (etapa_visible !== undefined && etapa_visible !== null) {
+    if (typeof etapa_visible !== 'string') {
+      throw badRequest("El campo 'etapa_visible' debe ser texto");
+    }
+    if (etapa_visible.length > MAX_ETAPA) {
+      throw badRequest(`El campo 'etapa_visible' no puede exceder ${MAX_ETAPA} caracteres`);
+    }
+  }
+  if (observaciones_documentos !== undefined && !Array.isArray(observaciones_documentos)) {
+    throw badRequest("El campo 'observaciones_documentos' debe ser un arreglo");
+  }
+  for (const item of observaciones_documentos || []) {
+    if (item?.estado_validacion && !VALIDACIONES_DOC_VALIDAS.includes(item.estado_validacion)) {
+      throw badRequest(
+        `estado_validacion '${item.estado_validacion}' inválido. Permitidos: ${VALIDACIONES_DOC_VALIDAS.join(', ')}`
+      );
+    }
+  }
 
   const client = await pool.connect();
   try {
@@ -106,13 +157,22 @@ async function processDecision(requestId, adminId, decisionData) {
     `;
     const solRes = await client.query(solQuery, [requestId]);
     if (solRes.rows.length === 0) {
-      const error = new Error('Solicitud no encontrada');
+      const error = new Error(`No existe una solicitud con id ${requestId}`);
       error.statusCode = 404;
       throw error;
     }
 
     const sol = solRes.rows[0];
     const estadoAnterior = sol.estado;
+
+    // Un expediente ya cerrado no admite una nueva decisión.
+    if (ESTADOS_CERRADOS.includes(estadoAnterior)) {
+      const error = new Error(
+        `La solicitud ya está en estado '${estadoAnterior}' y no admite nuevas decisiones`
+      );
+      error.statusCode = 409;
+      throw error;
+    }
 
     // Actualizar estados de validación de los documentos si se pasaron
     if (Array.isArray(observaciones_documentos)) {
@@ -156,7 +216,9 @@ async function processDecision(requestId, adminId, decisionData) {
         nuevaEtapa = 'Finalizado';
       } else {
         estadoNuevo = 'EN PROCESO';
-        nuevaEtapa = etapa_visible || 'Revisión Documentaria Aprobada Parcialmente';
+        // 'Revisión Documentaria Aprobada Parcialmente' son 43 caracteres y la
+        // columna es VARCHAR(40): esta rama reventaba con un 500 de Postgres.
+        nuevaEtapa = etapa_visible || 'Revisión parcial aprobada';
       }
     } else if (accion === 'OBSERVAR') {
       estadoNuevo = 'OBSERVADO';
@@ -210,24 +272,155 @@ async function processDecision(requestId, adminId, decisionData) {
   }
 }
 
-async function createProcedure(data) {
-  const { cod_tramite, id_categoria, nombre_tramite, descripcion, base_legal, precio, dias_habiles, unidad_responsable } = data;
+/**
+ * Da de alta un TIPO de trámite en el catálogo TUPA (no una solicitud).
+ *
+ * Crea la fila en `tramite` y, en la misma transacción, sus `requisito`.
+ * Acepta `nombre_categoria` para crear la categoría al vuelo si aún no
+ * existe, de modo que el admin no tenga que darla de alta aparte.
+ */
+async function createProcedure(data = {}) {
+  const {
+    cod_tramite,
+    id_categoria,
+    nombre_categoria,
+    nombre_tramite,
+    descripcion,
+    base_legal,
+    precio,
+    dias_habiles,
+    unidad_responsable,
+    requisitos,
+  } = data;
 
-  if (!cod_tramite || !nombre_tramite) {
-    const error = new Error('Código de trámite y nombre son requeridos');
-    error.statusCode = 400;
+  if (!cod_tramite || !String(cod_tramite).trim()) {
+    throw badRequest('El código de trámite es requerido');
+  }
+  if (!nombre_tramite || !String(nombre_tramite).trim()) {
+    throw badRequest('El nombre del trámite es requerido');
+  }
+
+  const codigo = String(cod_tramite).trim().toUpperCase();
+  if (codigo.length > 20) {
+    throw badRequest('El código de trámite no puede exceder 20 caracteres');
+  }
+  if (String(nombre_tramite).trim().length > 200) {
+    throw badRequest('El nombre del trámite no puede exceder 200 caracteres');
+  }
+
+  const precioNum = precio === undefined || precio === '' ? 0 : Number(precio);
+  if (Number.isNaN(precioNum) || precioNum < 0) {
+    throw badRequest('El precio debe ser un número mayor o igual a 0');
+  }
+
+  const diasNum = dias_habiles === undefined || dias_habiles === '' ? 1 : Number(dias_habiles);
+  if (!Number.isInteger(diasNum) || diasNum < 1) {
+    throw badRequest('Los días hábiles deben ser un entero mayor o igual a 1');
+  }
+
+  const listaRequisitos = Array.isArray(requisitos) ? requisitos : [];
+  for (const r of listaRequisitos) {
+    const texto = typeof r === 'string' ? r : r?.descripcion_requisito;
+    if (!texto || !String(texto).trim()) {
+      throw badRequest('Cada requisito necesita una descripción');
+    }
+    if (String(texto).trim().length > 400) {
+      throw badRequest('Cada requisito no puede exceder 400 caracteres');
+    }
+  }
+
+  const existe = await pool.query('SELECT cod_tramite FROM tramite WHERE cod_tramite = $1', [codigo]);
+  if (existe.rows.length > 0) {
+    const error = new Error(`Ya existe un trámite con el código ${codigo}`);
+    error.statusCode = 409;
     throw error;
   }
 
-  const query = `
-    INSERT INTO tramite (cod_tramite, id_categoria, nombre_tramite, descripcion, base_legal, precio, dias_habiles, unidad_responsable, vigente)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, true)
-    RETURNING *;
-  `;
-  const { rows } = await pool.query(query, [
-    cod_tramite, id_categoria, nombre_tramite, descripcion, base_legal, precio || 0, dias_habiles || 1, unidad_responsable
-  ]);
-  return rows[0];
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    // Resolver la categoría: por id, por nombre existente, o creándola.
+    let categoriaId = id_categoria ? Number(id_categoria) : null;
+
+    if (!categoriaId && nombre_categoria && String(nombre_categoria).trim()) {
+      const nombreCat = String(nombre_categoria).trim();
+      const encontrada = await client.query(
+        'SELECT id_categoria FROM categoria WHERE LOWER(nombre_categoria) = LOWER($1)',
+        [nombreCat]
+      );
+      if (encontrada.rows.length > 0) {
+        categoriaId = encontrada.rows[0].id_categoria;
+      } else {
+        const creada = await client.query(
+          `INSERT INTO categoria (nombre_categoria, icono, activo)
+           VALUES ($1, 'description', true) RETURNING id_categoria`,
+          [nombreCat]
+        );
+        categoriaId = creada.rows[0].id_categoria;
+      }
+    }
+
+    if (categoriaId) {
+      const cat = await client.query('SELECT id_categoria FROM categoria WHERE id_categoria = $1', [
+        categoriaId,
+      ]);
+      if (cat.rows.length === 0) {
+        throw httpErrorLocal(`No existe la categoría ${categoriaId}`, 404);
+      }
+    }
+
+    const insertTramite = await client.query(
+      `INSERT INTO tramite
+         (cod_tramite, id_categoria, nombre_tramite, descripcion, base_legal,
+          precio, dias_habiles, unidad_responsable, vigente)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,true)
+       RETURNING *`,
+      [
+        codigo,
+        categoriaId,
+        String(nombre_tramite).trim(),
+        descripcion?.trim() || null,
+        base_legal?.trim() || null,
+        precioNum,
+        diasNum,
+        unidad_responsable?.trim() || null,
+      ]
+    );
+
+    const creados = [];
+    let orden = 1;
+    for (const r of listaRequisitos) {
+      const texto = typeof r === 'string' ? r : r.descripcion_requisito;
+      const obligatorio = typeof r === 'string' ? true : r.es_obligatorio !== false;
+
+      const ins = await client.query(
+        `INSERT INTO requisito (cod_tramite, descripcion_requisito, es_obligatorio, orden)
+         VALUES ($1,$2,$3,$4)
+         RETURNING id_requisito, descripcion_requisito, es_obligatorio, orden`,
+        [codigo, String(texto).trim(), obligatorio, orden]
+      );
+      creados.push(ins.rows[0]);
+      orden += 1;
+    }
+
+    await client.query('COMMIT');
+
+    const tramite = insertTramite.rows[0];
+    tramite.requisitos = creados;
+    return tramite;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+function httpErrorLocal(message, statusCode) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
 }
 
 async function toggleProcedure(cod_tramite) {
@@ -246,7 +439,10 @@ async function toggleProcedure(cod_tramite) {
   return rows[0];
 }
 
-async function listUsers({ search, limit = 50, offset = 0 }) {
+async function listUsers(filters = {}) {
+  const { search } = filters;
+  const { limit, offset } = parsePagination(filters, { defaultLimit: 50, maxLimit: 200 });
+
   const conditions = [];
   const params = [];
   let paramIdx = 1;
@@ -266,13 +462,15 @@ async function listUsers({ search, limit = 50, offset = 0 }) {
     ORDER BY created_at DESC
     LIMIT $${paramIdx} OFFSET $${paramIdx + 1}
   `;
-  params.push(parseInt(limit, 10), parseInt(offset, 10));
+  params.push(limit, offset);
 
   const { rows } = await pool.query(query, params);
   return rows;
 }
 
-async function toggleUserActive(userId) {
+async function toggleUserActive(rawUserId) {
+  const userId = parseId(rawUserId, 'id');
+
   const query = `
     UPDATE usuario_general
     SET activo = NOT activo
